@@ -105,6 +105,19 @@ class SmppSmsAdapter implements SmsAdapter {
     });
   }
 
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private scheduleReconnect() {
+    if (this.reconnectTimer) return; // déjà planifié
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      logger.info('[SMPP] Tentative de reconnexion...');
+      this.getSession().catch((err: Error) =>
+        logger.error('[SMPP] Echec reconnexion, nouvel essai dans 10s:', err.message)
+      );
+    }, 5000);
+  }
+
   private connect(): Promise<any> {
     return new Promise((resolve, reject) => {
       const session = smpp.connect({
@@ -113,12 +126,15 @@ class SmppSmsAdapter implements SmsAdapter {
         auto_enquire_link_period: 30000,
       });
 
+      let resolved = false;
+
       session.bind_transceiver({
         system_id:         this.systemId,
         password:          this.password,
         interface_version: 0x34,
       }, (pdu: any) => {
         if (pdu.command_status === 0) {
+          resolved = true;
           logger.info('[SMPP] Connexion et authentification réussies.');
 
           // ── SMS entrants (MO — Mobile Originated) ──────────────────────────
@@ -174,12 +190,19 @@ class SmppSmsAdapter implements SmsAdapter {
       session.on('error', (err: Error) => {
         this.session = null;
         logger.error('[SMPP] Erreur de session:', err.message);
-        reject(err);
+        if (!resolved) {
+          reject(err);
+        } else {
+          this.scheduleReconnect();
+        }
       });
 
       session.on('close', () => {
         this.session = null;
-        logger.warn('[SMPP] Session fermée.');
+        logger.warn('[SMPP] Session fermée. Reconnexion automatique dans 5s...');
+        if (resolved) {
+          this.scheduleReconnect();
+        }
       });
     });
   }
