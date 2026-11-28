@@ -107,15 +107,24 @@ class SmppSmsAdapter implements SmsAdapter {
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private reconnectDelay = 5000; // délai initial 5s
+
   private scheduleReconnect() {
     if (this.reconnectTimer) return; // déjà planifié
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       logger.info('[SMPP] Tentative de reconnexion...');
-      this.getSession().catch((err: Error) =>
-        logger.error('[SMPP] Echec reconnexion, nouvel essai dans 10s:', err.message)
-      );
-    }, 5000);
+      this.getSession()
+        .then(() => {
+          this.reconnectDelay = 5000; // reset délai après succès
+        })
+        .catch((err: Error) => {
+          // Augmente le délai progressivement (5s → 10s → 20s → max 60s)
+          this.reconnectDelay = Math.min(this.reconnectDelay * 2, 60000);
+          logger.error(`[SMPP] Echec reconnexion, nouvel essai dans ${this.reconnectDelay / 1000}s:`, err.message);
+          this.scheduleReconnect(); // ← réessaie indéfiniment
+        });
+    }, this.reconnectDelay);
   }
 
   private connect(): Promise<any> {
