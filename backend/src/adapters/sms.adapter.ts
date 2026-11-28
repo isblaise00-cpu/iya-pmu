@@ -102,6 +102,7 @@ class SmppSmsAdapter implements SmsAdapter {
     logger.info('[SMPP] Handler SMS entrant enregistré — connexion initiale en cours...');
     this.getSession().catch((err: Error) => {
       logger.error('[SMPP] Echec connexion initiale:', err.message);
+      this.scheduleReconnect(); // réessaie si ONatel est indisponible au démarrage
     });
   }
 
