@@ -51,7 +51,7 @@ class OrangeSmsAdapter implements SmsAdapter {
       );
       return { success: true, messageId: res.data?.resourceReference?.resourceURL };
     } catch (err: any) {
-      logger.error('Orange SMS error:', err.message);
+      logger.error(`Orange SMS error: ${err.message}`);
       return { success: false, error: err.message };
     }
   }
@@ -75,7 +75,7 @@ class TwilioSmsAdapter implements SmsAdapter {
       );
       return { success: true, messageId: res.data.sid };
     } catch (err: any) {
-      logger.error('Twilio SMS error:', err.message);
+      logger.error(`Twilio SMS error: ${err.message}`);
       return { success: false, error: err.message };
     }
   }
@@ -92,6 +92,8 @@ class SmppSmsAdapter implements SmsAdapter {
   private password = process.env.SMPP_PASSWORD!;
   private sender   = process.env.SMS_SENDER || 'IYA';
   private session: any = null;
+  /** Connexion en cours : partagée par tous les appels concurrents de getSession(). */
+  private connecting: Promise<any> | null = null;
   private inboundHandler: ((phone: string, body: string) => Promise<any>) | null = null;
 
   /** Enregistre le handler appelé à la réception d'un SMS entrant (deliver_sm).
@@ -101,7 +103,7 @@ class SmppSmsAdapter implements SmsAdapter {
     this.inboundHandler = handler;
     logger.info('[SMPP] Handler SMS entrant enregistré — connexion initiale en cours...');
     this.getSession().catch((err: Error) => {
-      logger.error('[SMPP] Echec connexion initiale:', err.message);
+      logger.error(`[SMPP] Echec connexion initiale: ${err.message}`);
       this.scheduleReconnect(); // réessaie si ONatel est indisponible au démarrage
     });
   }
@@ -122,7 +124,7 @@ class SmppSmsAdapter implements SmsAdapter {
         .catch((err: Error) => {
           // Augmente le délai progressivement (5s → 10s → 20s → max 60s)
           this.reconnectDelay = Math.min(this.reconnectDelay * 2, 60000);
-          logger.error(`[SMPP] Echec reconnexion, nouvel essai dans ${this.reconnectDelay / 1000}s:`, err.message);
+          logger.error(`[SMPP] Echec reconnexion, nouvel essai dans ${this.reconnectDelay / 1000}s: ${err.message}`);
           this.scheduleReconnect(); // ← réessaie indéfiniment
         });
     }, this.reconnectDelay);
@@ -186,20 +188,22 @@ class SmppSmsAdapter implements SmsAdapter {
 
             if (body && this.inboundHandler) {
               this.inboundHandler(phone, body).catch((err: Error) => {
-                logger.error('[SMPP] Erreur traitement SMS entrant:', err.message);
+                logger.error(`[SMPP] Erreur traitement SMS entrant: ${err.message}`);
               });
             }
           });
 
           resolve(session);
         } else {
+          // Ferme le socket du bind refusé pour ne pas laisser de connexion orpheline.
+          try { session.close(); } catch { /* déjà fermé */ }
           reject(new Error(`SMPP bind échoué — status: ${pdu.command_status}`));
         }
       });
 
       session.on('error', (err: Error) => {
-        this.session = null;
-        logger.error('[SMPP] Erreur de session:', err.message);
+        if (this.session === session) this.session = null;
+        logger.error(`[SMPP] Erreur de session: ${err.message}`);
         if (!resolved) {
           reject(err);
         } else {
@@ -208,8 +212,13 @@ class SmppSmsAdapter implements SmsAdapter {
       });
 
       session.on('close', () => {
+        // Une session plus ancienne qui se ferme ne doit pas effacer la session active.
+        if (this.session !== session) {
+          logger.debug('[SMPP] Fermeture d\'une session inactive, ignorée.');
+          return;
+        }
         this.session = null;
-        logger.warn('[SMPP] Session fermée. Reconnexion automatique dans 5s...');
+        logger.warn(`[SMPP] Session fermée. Reconnexion automatique dans ${this.reconnectDelay / 1000}s...`);
         if (resolved) {
           this.scheduleReconnect();
         }
@@ -219,8 +228,19 @@ class SmppSmsAdapter implements SmsAdapter {
 
   private async getSession(): Promise<any> {
     if (this.session && !this.session.socket.destroyed) return this.session;
-    this.session = await this.connect();
-    return this.session;
+    // Une seule tentative de connexion à la fois : sinon chaque envoi concurrent
+    // ouvre sa propre session et ONatel rejette les binds en double.
+    if (!this.connecting) {
+      this.connecting = this.connect()
+        .then((session) => {
+          this.session = session;
+          return session;
+        })
+        .finally(() => {
+          this.connecting = null;
+        });
+    }
+    return this.connecting;
   }
 
   async send(msg: SmsMessage): Promise<SmsResult> {
@@ -263,7 +283,7 @@ class SmppSmsAdapter implements SmsAdapter {
         });
       });
     } catch (err: any) {
-      logger.error('[SMPP] Erreur:', err.message);
+      logger.error(`[SMPP] Erreur: ${err.message}`);
       return { success: false, error: err.message };
     }
   }

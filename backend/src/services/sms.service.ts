@@ -293,6 +293,14 @@ export async function handleIncomingSms(phone: string, body: string) {
 // Envoi sortant : pronostic hippique à tous les abonnés actifs
 // ──────────────────────────────────────────────────────────────────────────────
 
+/** Envoie les SMS un par un : un envoi en parallèle sature la session SMPP
+ *  (ONatel coupe la connexion au-delà de son débit autorisé). */
+async function sendSequentially<T, R>(items: T[], fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i++) results.push(await fn(items[i], i));
+  return results;
+}
+
 export async function sendSmsToSubscriber(subscriberId: number, message: string, campaignId?: number) {
   const subscriber = await prisma.subscriber.findUnique({ where: { id: subscriberId } });
   if (!subscriber) throw new Error('Subscriber not found');
@@ -330,12 +338,12 @@ export async function sendPronosticToActiveSubscribers(pronosticId: number) {
   const activeSubscribers = await prisma.subscriber.findMany({ where: { status: 'ACTIVE' } });
 
   // Round-robin : chaque abonné reçoit une combinaison différente dans l'ordre
-  const results = await Promise.all(activeSubscribers.map((sub, i) => {
+  const results = await sendSequentially(activeSubscribers, (sub, i) => {
     const combo = proposals[i % proposals.length];
     const nums = (combo.nums as number[]).join(' - ');
     const message = renderHippiqueSms(templateSetting?.value, { date: ds, hippodrome, nums });
     return sendSmsToSubscriber(sub.id, message);
-  }));
+  });
 
   await prisma.pronostic.update({ where: { id: pronosticId }, data: { isSent: true } });
 
@@ -385,7 +393,7 @@ export async function sendResultToActiveSubscribers(resultId: number) {
   const message = `ARRIVEE ${type}${ds}:\n${arrival.join('-')}`;
 
   const activeSubscribers = await prisma.subscriber.findMany({ where: { status: 'ACTIVE' } });
-  const results = await Promise.all(activeSubscribers.map((sub) => sendSmsToSubscriber(sub.id, message)));
+  const results = await sendSequentially(activeSubscribers, (sub) => sendSmsToSubscriber(sub.id, message));
 
   await (prisma.result as any).update({ where: { id: resultId }, data: { isSent: true } });
 
@@ -428,7 +436,7 @@ export async function sendSportPronosticToActiveSubscribers(pronosticId: number,
     .replace('{confidence}', String(pronostic.confidence));
 
   const activeSubscribers = await prisma.subscriber.findMany({ where: { status: 'ACTIVE' } });
-  const results = await Promise.all(activeSubscribers.map((sub) => sendSmsToSubscriber(sub.id, message)));
+  const results = await sendSequentially(activeSubscribers, (sub) => sendSmsToSubscriber(sub.id, message));
   await prisma.sportPronostic.update({ where: { id: pronosticId }, data: { isSent: true } });
 
   const sent = results.filter((r) => r.success).length;

@@ -51,8 +51,9 @@ router.post('/campaigns/:id/send', async (req: Request, res: Response) => {
       recipients = subscribers.map((s) => ({ phone: s.phone, subscriberId: s.id }));
     }
 
-    const results = await Promise.all(
-      recipients.map(async ({ phone, subscriberId }) => {
+    // Envoi séquentiel : un envoi en parallèle sature la session SMPP.
+    const results: { success: boolean }[] = [];
+    for (const { phone, subscriberId } of recipients) {
         const result = await smsAdapter.send({ to: phone, message: campaign.message });
         await prisma.smsLog.create({
           data: {
@@ -63,9 +64,8 @@ router.post('/campaigns/:id/send', async (req: Request, res: Response) => {
             errorMessage: result.error ?? null,
           },
         });
-        return result;
-      })
-    );
+        results.push(result);
+    }
 
     const sent = results.filter((r) => r.success).length;
     await prisma.smsCampaign.update({
