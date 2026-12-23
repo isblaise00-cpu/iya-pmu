@@ -87,6 +87,9 @@ class TwilioSmsAdapter implements SmsAdapter {
   }
 }
 
+/** Délai max pour obtenir la réponse au bind_transceiver. */
+const SMPP_BIND_TIMEOUT_MS = 15000;
+
 class SmppSmsAdapter implements SmsAdapter {
   private host     = process.env.SMPP_HOST!;
   private port     = Number(process.env.SMPP_PORT || 5019);
@@ -178,15 +181,36 @@ class SmppSmsAdapter implements SmsAdapter {
         auto_enquire_link_period: 30000,
       });
 
-      let resolved = false;
+      let resolved = false; // bind réussi
+      let settled  = false; // promesse résolue ou rejetée
+
+      // Échec avant la fin du bind : on ferme le socket et on rejette UNE fois.
+      // Sans cela, une connexion fermée par ONatel sans réponse au bind laissait
+      // la promesse en attente pour toujours : plus aucune reconnexion, et tous
+      // les envois bloqués derrière getSession().
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bindTimer);
+        try { session.close(); } catch { /* déjà fermé */ }
+        reject(err);
+      };
+
+      const bindTimer = setTimeout(
+        () => fail(new Error(`SMPP bind sans réponse après ${SMPP_BIND_TIMEOUT_MS / 1000}s`)),
+        SMPP_BIND_TIMEOUT_MS,
+      );
 
       session.bind_transceiver({
         system_id:         this.systemId,
         password:          this.password,
         interface_version: 0x34,
       }, (pdu: any) => {
+        if (settled) return; // délai déjà dépassé : session abandonnée
         if (pdu.command_status === 0) {
           resolved = true;
+          settled  = true;
+          clearTimeout(bindTimer);
           logger.info('[SMPP] Connexion et authentification réussies.');
 
           // ── SMS entrants (MO — Mobile Originated) ──────────────────────────
@@ -235,9 +259,8 @@ class SmppSmsAdapter implements SmsAdapter {
 
           resolve(session);
         } else {
-          // Ferme le socket du bind refusé pour ne pas laisser de connexion orpheline.
-          try { session.close(); } catch { /* déjà fermé */ }
-          reject(new Error(`SMPP bind échoué — status: ${pdu.command_status}`));
+          // fail() ferme aussi le socket : pas de connexion orpheline.
+          fail(new Error(`SMPP bind échoué — status: ${pdu.command_status}`));
         }
       });
 
@@ -245,13 +268,18 @@ class SmppSmsAdapter implements SmsAdapter {
         if (this.session === session) this.session = null;
         logger.error(`[SMPP] Erreur de session: ${err.message}`);
         if (!resolved) {
-          reject(err);
+          fail(err);
         } else {
           this.scheduleReconnect();
         }
       });
 
       session.on('close', () => {
+        if (!resolved) {
+          // Fermée avant la réponse au bind (ou après un refus déjà traité).
+          fail(new Error('Connexion fermée par ONatel avant la réponse au bind'));
+          return;
+        }
         // Une session plus ancienne qui se ferme ne doit pas effacer la session active.
         if (this.session !== session) {
           logger.debug('[SMPP] Fermeture d\'une session inactive, ignorée.');
