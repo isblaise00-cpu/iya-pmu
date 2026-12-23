@@ -19,6 +19,8 @@ export interface SmsAdapter {
   sendBulk(messages: SmsMessage[]): Promise<SmsResult[]>;
   /** Optionnel — SMPP uniquement. Enregistre un handler pour les SMS entrants (deliver_sm). */
   onInbound?: (handler: (phone: string, body: string) => Promise<any>) => void;
+  /** Optionnel — SMPP uniquement. Ferme proprement la connexion (unbind) avant l'arrêt du process. */
+  shutdown?: () => Promise<void>;
 }
 
 class MockSmsAdapter implements SmsAdapter {
@@ -112,7 +114,45 @@ class SmppSmsAdapter implements SmsAdapter {
 
   private reconnectDelay = 5000; // délai initial 5s
 
+  /** Passe à true à l'arrêt du process : bloque toute nouvelle connexion ou reconnexion. */
+  private shuttingDown = false;
+
+  /** Envoie un unbind à ONatel puis ferme le socket. Sans cela, ONatel considère
+   *  l'ancienne session encore active après un redémarrage et refuse le nouveau
+   *  bind (status 13 / ESME_RBINDFAIL) jusqu'à expiration de son côté.
+   *  Le délai doit rester sous le kill_timeout de PM2 (1600 ms par défaut). */
+  async shutdown(timeoutMs = 1000): Promise<void> {
+    this.shuttingDown = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const session = this.session;
+    this.session = null;
+    if (!session || session.socket?.destroyed) return;
+
+    logger.info('[SMPP] Arrêt : envoi de unbind à ONatel...');
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        logger.warn('[SMPP] Pas de réponse à unbind, fermeture forcée.');
+        resolve();
+      }, timeoutMs);
+      try {
+        session.unbind(() => {
+          clearTimeout(timer);
+          logger.info('[SMPP] Session libérée (unbind_resp reçu).');
+          resolve();
+        });
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    try { session.close(); } catch { /* déjà fermé */ }
+  }
+
   private scheduleReconnect() {
+    if (this.shuttingDown) return;
     if (this.reconnectTimer) return; // déjà planifié
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -227,6 +267,7 @@ class SmppSmsAdapter implements SmsAdapter {
   }
 
   private async getSession(): Promise<any> {
+    if (this.shuttingDown) throw new Error('Arrêt du serveur en cours, connexion SMPP fermée.');
     if (this.session && !this.session.socket.destroyed) return this.session;
     // Une seule tentative de connexion à la fois : sinon chaque envoi concurrent
     // ouvre sa propre session et ONatel rejette les binds en double.

@@ -81,7 +81,7 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
   res.status(500).json({ error: 'Internal server error' });
 });
 
-app.listen(env.PORT, () => {
+const server = app.listen(env.PORT, () => {
   logger.info(`Backend API running on http://0.0.0.0:${env.PORT}`);
 
   // ── Handler SMS entrants via SMPP (deliver_sm) ───────────────────────────
@@ -92,5 +92,24 @@ app.listen(env.PORT, () => {
     logger.info('[SMS] Handler SMS entrant (SMPP deliver_sm) actif.');
   }
 });
+
+// ── Arrêt propre (PM2 envoie SIGINT au restart, SIGTERM au stop) ─────────────
+// Libère la session SMPP chez ONatel pour que le redémarrage suivant puisse se
+// connecter immédiatement (sinon bind refusé, status 13).
+let stopping = false;
+async function gracefulShutdown(signal: string) {
+  if (stopping) return;
+  stopping = true;
+  logger.info(`[Arrêt] Signal ${signal} reçu, fermeture en cours...`);
+  server.close();
+  try {
+    await smsAdapter.shutdown?.();
+  } catch (err: any) {
+    logger.error(`[Arrêt] Erreur fermeture SMS: ${err.message}`);
+  }
+  process.exit(0);
+}
+process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
+process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
 
 export default app;
